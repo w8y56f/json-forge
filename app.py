@@ -2254,6 +2254,7 @@ class JsonWindow(QMainWindow):
         view.retranslate(self.language)
         view.textEdited.connect(lambda side, text: self._apply_comparison_edit(tab, side, text))
         view.historyRequested.connect(lambda side, redo: self._comparison_history(tab, side, redo))
+        view.fontZoomRequested.connect(self.adjust_editor_font_size)
         view.active_side = 1 if view.unified else 0
         for side, (title, pane) in enumerate(zip(view.titles, (view.left, view.right))):
             title.clicked.connect(lambda checked=False, side=side: self._activate_source(tab, side))

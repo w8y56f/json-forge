@@ -82,6 +82,7 @@ class DiffGutter(QWidget):
 
 class DiffEditor(QPlainTextEdit):
     historyRequested = Signal(bool)
+    fontZoomRequested = Signal(int)
 
     def __init__(self, side):
         super().__init__()
@@ -106,6 +107,16 @@ class DiffEditor(QPlainTextEdit):
         self.updateRequest.connect(lambda *_: self.gutter.update())
         self.setToolTip("显示原文行号，细线标记另一侧的变化位置。")
         self.update_gutter()
+
+    def wheelEvent(self, event):
+        zoom_modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier
+        if event.modifiers() & zoom_modifiers:
+            delta = event.angleDelta().y() or event.pixelDelta().y()
+            if delta:
+                self.fontZoomRequested.emit(1 if delta > 0 else -1)
+                event.accept()
+                return
+        super().wheelEvent(event)
 
     def update_gutter(self):
         width = 18 + self.fontMetrics().horizontalAdvance("9") * len(str(max(1, self.blockCount())))
@@ -413,6 +424,7 @@ class CompareView(QWidget):
     textEdited = Signal(int, str)
     historyRequested = Signal(int, bool)
     swapRequested = Signal()
+    fontZoomRequested = Signal(int)
 
     def __init__(self, highlighter_factory, parent=None, *, highlight="words", viewer="side", align=False, sync=True, wrap=False):
         super().__init__(parent)
@@ -488,6 +500,7 @@ class CompareView(QWidget):
         self.right.setAccessibleName("Right comparison text")
         self.titles = []
         for editor in (self.left, self.right):
+            editor.fontZoomRequested.connect(self.fontZoomRequested)
             pane = QWidget()
             column = QVBoxLayout(pane)
             column.setContentsMargins(0, 0, 0, 0)
