@@ -39,6 +39,7 @@ from json_tools import (
     rewrite_json_like_quote_escapes, searchable_spans, value_stats,
 )
 from version_info import COMMIT_ID, DISPLAY_COMMIT_ID, DISPLAY_VERSION
+from update_check import AUTO_CHECK_KEY, Release, UpdateChecker
 from windows_taskbar import (
     clear_window_identity, configure_process_identity, configure_window_identity,
 )
@@ -433,6 +434,61 @@ def system_ui_size():
     return max(9, min(24, round(QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont).pointSizeF())))
 
 
+class AboutPanel(QWidget):
+    auto_check_changed = Signal()
+
+    def __init__(self, settings: QSettings, language: str, parent=None):
+        super().__init__(parent)
+        self.settings = settings
+        self.language = language
+        tr = lambda zh, en, **values: localized(language, zh, en, **values)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        build_label = f" ({DISPLAY_COMMIT_ID})" if DISPLAY_COMMIT_ID != "unknown" else ""
+        self.version_label = QLabel(f"{APP_NAME} {APP_VERSION}{build_label}")
+        font = self.version_label.font()
+        font.setBold(True)
+        self.version_label.setFont(font)
+        self.version_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.version_label)
+        description = QLabel(tr(
+            "基于 Python 的版本：{version}\n\n"
+            "如果使用电脑环境中的 Python，请注意 Python 版本兼容性；"
+            "版本过高或过低都可能导致问题。\n\n"
+            "本地 JSON 格式化、转换与路径定位工具\n\nPowered by Stone Wang",
+            "Python base version: {version}\n\n"
+            "If you use your computer's Python environment, check Python version compatibility; "
+            "versions that are too new or too old may cause issues.\n\n"
+            "A local JSON tool for formatting, converting, and navigating JSON\n\nPowered by Stone Wang",
+            version=platform.python_version(),
+        ))
+        description.setWordWrap(True)
+        layout.addWidget(description)
+        layout.addSpacing(10)
+        self.auto_update_checkbox = QCheckBox(tr("自动检查更新", "Automatically check for updates"))
+        self.auto_update_checkbox.setChecked(
+            setting_as_bool(settings, AUTO_CHECK_KEY, default_setting(AUTO_CHECK_KEY, True))
+        )
+        self.auto_update_checkbox.toggled.connect(self._save_auto_check)
+        layout.addWidget(self.auto_update_checkbox)
+        layout.addWidget(QLabel(tr("更改立即生效。", "Changes take effect immediately.")))
+        self.check_now_button = QPushButton()
+        self.check_now_button.setAutoDefault(False)
+        self.set_checking(False)
+        layout.addWidget(self.check_now_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addStretch()
+
+    def _save_auto_check(self, enabled: bool):
+        self.settings.setValue(AUTO_CHECK_KEY, enabled)
+        self.settings.sync()
+        self.auto_check_changed.emit()
+
+    def set_checking(self, checking: bool):
+        labels = ("正在检查…", "Checking…") if checking else ("立即检查", "Check Now")
+        self.check_now_button.setText(localized(self.language, *labels))
+        self.check_now_button.setEnabled(not checking)
+
+
 class MoreSettingsDialog(QDialog):
     def __init__(self, settings: QSettings, language: str, parent=None):
         super().__init__(parent)
@@ -526,6 +582,8 @@ class MoreSettingsDialog(QDialog):
         options.addRow(self.wrap_default)
         self._load_compare_defaults()
         tabs.addTab(compare, tr("对比", "Comparison"))
+        self.about_panel = AboutPanel(settings, language)
+        tabs.addTab(self.about_panel, tr("关于", "About"))
         layout.addWidget(tabs)
 
         buttons = QDialogButtonBox()
@@ -1401,6 +1459,13 @@ class JsonWindow(QMainWindow):
             self.settings.setValue("editor_font_size", self.editor_font_size)
             self.settings.sync()
         self.default_hint = platform_shortcut_hint(language=self.language)
+        self.update_checker = UpdateChecker(self.settings, self)
+        self.update_checker.finished.connect(self._show_update_result)
+        self._manual_update_panel: AboutPanel | None = None
+        self._pending_update: Release | None = None
+        self._update_reminder_timer = QTimer(self)
+        self._update_reminder_timer.setSingleShot(True)
+        self._update_reminder_timer.timeout.connect(self._show_pending_update)
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(QIcon(str(application_icon_path())))
         self.resize(1560, 720)
@@ -2942,7 +3007,12 @@ class JsonWindow(QMainWindow):
 
     def show_more_settings(self):
         dialog = MoreSettingsDialog(self.settings, self.language, self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
+        self._connect_about_panel(dialog.about_panel)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        self._detach_about_panel(dialog.about_panel)
+        dialog.deleteLater()
+        self._schedule_update_checks()
+        if accepted:
             self.apply_language(
                 self.settings.value("language", default_setting("language", "en"))
             )
@@ -3002,26 +3072,133 @@ class JsonWindow(QMainWindow):
             width = setting_as_int(self.settings, "documents_width", 200, 100, 600)
             self.workspace_splitter.setSizes([width, max(300, self.workspace_splitter.width() - width)])
 
-    def show_about(self):
-        box = QMessageBox(self)
-        box.setWindowTitle(self.tr(f"关于 {APP_NAME}", f"About {APP_NAME}"))
+    def _connect_about_panel(self, panel: AboutPanel):
+        panel.auto_check_changed.connect(self._schedule_update_checks)
+        panel.check_now_button.clicked.connect(lambda: self._check_for_updates(panel))
+
+    def _detach_about_panel(self, panel: AboutPanel):
+        if self._manual_update_panel is panel:
+            self._manual_update_panel = None
+
+    def _schedule_update_checks(self, *, delay_ms: int = 0):
+        enabled = setting_as_bool(
+            self.settings, AUTO_CHECK_KEY, default_setting(AUTO_CHECK_KEY, True)
+        )
+        self.update_checker.set_auto_enabled(enabled, delay_ms=delay_ms)
+        if not enabled:
+            self._pending_update = None
+            self._update_reminder_timer.stop()
+
+    def _check_for_updates(self, panel: AboutPanel):
+        self._manual_update_panel = panel
+        panel.set_checking(True)
+        self.update_checker.check(manual=True)
+
+    def _open_release_page(self, parent: QWidget, release: Release):
+        if not QDesktopServices.openUrl(QUrl(release.url)):
+            QMessageBox.warning(
+                parent, APP_NAME,
+                self.tr(
+                    "无法打开浏览器。发布页面：\n{url}",
+                    "Could not open the browser. Release page:\n{url}", url=release.url,
+                ),
+            )
+
+    def _show_update_result(self, manual: bool, release: Release | None, error: str):
+        if not manual:
+            if self.update_checker.auto_enabled and release and self.update_checker.can_remind(release):
+                self._pending_update = release
+                self._update_reminder_timer.start(0)
+            return
+
+        panel, self._manual_update_panel = self._manual_update_panel, None
+        parent = self
+        if panel is not None:
+            panel.set_checking(False)
+            if panel.window().isVisible():
+                parent = panel.window()
+        title = self.tr("检查更新", "Check for Updates")
+        if error:
+            messages = {
+                "timeout": ("检查更新超时，请稍后重试。", "The update check timed out. Try again later."),
+                "rate_limit": ("GitHub 请求已达限额，请稍后重试。", "GitHub rate limit reached. Try again later."),
+                "no_release": ("找不到正式发布版本。", "No published stable release was found."),
+                "invalid": ("无法识别 GitHub 返回的发布信息。", "GitHub returned unexpected release information."),
+                "network": ("无法从 GitHub 获取更新信息，请检查网络连接。",
+                            "Could not check GitHub for updates. Check your network connection."),
+            }
+            QMessageBox.warning(parent, title, self.tr(*messages[error]))
+            return
+
+        self._pending_update = None
+        self._update_reminder_timer.stop()
+        if release is None:
+            QMessageBox.information(parent, title, self.tr(
+                "当前版本 {current} 已是最新。", "You’re up to date ({current}).", current=APP_VERSION,
+            ))
+        else:
+            self._show_release_dialog(parent, release, automatic=False)
+
+    def _show_pending_update(self):
+        release = self._pending_update
+        if release is None:
+            return
+        if not self.update_checker.auto_enabled:
+            self._pending_update = None
+        elif self.update_checker.manual or QApplication.activeModalWidget() is not None:
+            self._update_reminder_timer.start(250)
+        else:
+            self._pending_update = None
+            if self.update_checker.can_remind(release):
+                self._show_release_dialog(self, release, automatic=True)
+
+    def _show_release_dialog(self, parent: QWidget, release: Release, *, automatic: bool):
+        box = QMessageBox(parent)
+        box.setWindowTitle(self.tr("检查更新", "Check for Updates"))
         box.setIcon(QMessageBox.Icon.Information)
-        build_label = f" ({DISPLAY_COMMIT_ID})" if DISPLAY_COMMIT_ID != "unknown" else ""
-        box.setText(f"{APP_NAME} {APP_VERSION}{build_label}")
-        box.setInformativeText(self.tr(
-            "基于Python的版本：{version}\n\n"
-            "如果使用电脑环境中的 Python，请注意 Python 版本兼容性；"
-            "版本过高或过低都可能导致问题。\n\n"
-            "本地 JSON 格式化、转换与路径定位工具"
-            "\n\nPowered by Stone Wang",
-            "Python base version: {version}\n\n"
-            "If you use your computer's Python environment, check Python version compatibility; "
-            "versions that are too new or too old may cause issues.\n\n"
-            "A local tool for formatting, converting, and navigating JSON"
-            "\n\nPowered by Stone Wang",
-            version=platform.python_version(),
+        box.setText(self.tr(
+            "发现新版本 {latest}。当前版本为 {current}。",
+            "Version {latest} is available. You’re using {current}.",
+            latest=release.tag, current=APP_VERSION,
         ))
+        view = box.addButton(self.tr("查看 GitHub Release", "View GitHub Release"),
+                             QMessageBox.ButtonRole.AcceptRole)
+        if automatic:
+            box.setInformativeText(self.tr(
+                "你可以随时在「设置 → 关于 → 立即检查」手动检查更新。",
+                "You can check anytime under Settings → About → Check Now.",
+            ))
+            skip = box.addButton(self.tr("跳过此版本", "Skip This Version"),
+                                 QMessageBox.ButtonRole.ActionRole)
+            dismiss = box.addButton(self.tr("晚点提醒我", "Remind Me Later"),
+                                    QMessageBox.ButtonRole.RejectRole)
+        else:
+            dismiss = box.addButton(self.tr("关闭", "Close"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(dismiss)
+        box.setEscapeButton(dismiss)
         box.exec()
+        clicked = box.clickedButton()
+        box.deleteLater()
+        if automatic:
+            self.update_checker.defer_reminder(release, skip=clicked is skip)
+        if clicked is view:
+            self._open_release_page(parent, release)
+
+    def show_about(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.tr(f"关于 {APP_NAME}", f"About {APP_NAME}"))
+        dialog.setMinimumWidth(420)
+        layout = QVBoxLayout(dialog)
+        panel = AboutPanel(self.settings, self.language, dialog)
+        self._connect_about_panel(panel)
+        layout.addWidget(panel)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setText(self.tr("关闭", "Close"))
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+        self._detach_about_panel(panel)
+        dialog.deleteLater()
 
     def _confirm_exit(self) -> bool:
         box = QMessageBox(self)
@@ -3041,6 +3218,9 @@ class JsonWindow(QMainWindow):
             "confirm_exit",
             default_setting("confirm_exit", True),
         ) or self._confirm_exit():
+            self.update_checker.stop()
+            self._update_reminder_timer.stop()
+            self._pending_update = None
             self._session_save_timer.stop()
             self._save_session(force=True)
             if getattr(self, "_taskbar_hwnd", None) is not None:
@@ -4323,6 +4503,7 @@ def main():
         if configure_window_identity(hwnd, bundled_resource_path(), APP_NAME):
             window._taskbar_hwnd = hwnd
     window.show()
+    window._schedule_update_checks(delay_ms=5000)
     sys.exit(app.exec())
 
 

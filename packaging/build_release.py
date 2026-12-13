@@ -71,6 +71,7 @@ SOURCE_FILES = (
     "text_diff.py",
     "compare_view.py",
     "version_info.py",
+    "update_check.py",
     "windows_taskbar.py",
     "requirements.txt",
     "README.md",

@@ -10,13 +10,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QMimeData, QUrl, QPoint, QSettings, Qt
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QCloseEvent, QTextCursor
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QPlainTextEdit, QTabBar
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPlainTextEdit, QTabBar, QTabWidget
 
 from app import (
     APP_NAME,
     APP_VERSION,
     COMMIT_ID,
     DISPLAY_COMMIT_ID,
+    AboutPanel,
     JsonEditor,
     JsonWindow,
     MoreSettingsDialog,
@@ -32,6 +33,7 @@ from app import (
     session_file_path,
     settings_file_path,
 )
+from update_check import AUTO_CHECK_KEY, RELEASE_PAGE, Release
 
 
 class InstanceLockTests(unittest.TestCase):
@@ -416,12 +418,57 @@ class LanguageUiTests(unittest.TestCase):
         self.assertEqual(self.window.tab_bar.rename_hint, "双击标签标题可重命名")
 
     def test_about_displays_short_commit_beside_version(self):
-        with patch("app.QMessageBox") as dialog_type:
+        opened = []
+        with patch.object(QDialog, "exec", lambda dialog: opened.append(dialog)):
             self.window.show_about()
 
-        dialog = dialog_type.return_value
-        dialog.setText.assert_called_once_with(f"{APP_NAME} {APP_VERSION} ({DISPLAY_COMMIT_ID})")
-        dialog.exec.assert_called_once()
+        panel = opened[0].findChild(AboutPanel)
+        self.assertEqual(panel.version_label.text(), f"{APP_NAME} {APP_VERSION} ({DISPLAY_COMMIT_ID})")
+
+    def test_about_tab_saves_auto_updates_immediately_and_can_check_when_disabled(self):
+        self.window.apply_language("en")
+        dialog = MoreSettingsDialog(self.window.settings, "en", self.window)
+        self.addCleanup(dialog.deleteLater)
+        panel = dialog.about_panel
+        tabs = dialog.findChild(QTabWidget)
+        self.assertEqual(tabs.tabText(tabs.indexOf(panel)), "About")
+        self.assertTrue(panel.auto_update_checkbox.isChecked())
+        self.window._connect_about_panel(panel)
+        panel.auto_update_checkbox.setChecked(False)
+        dialog.reject()
+        self.assertFalse(self.window.settings.value(AUTO_CHECK_KEY, type=bool))
+        self.assertFalse(self.window.update_checker.auto_enabled)
+        opened = []
+        with patch.object(QDialog, "exec", lambda dialog: opened.append(dialog)):
+            self.window.show_about()
+        standalone = opened[0].findChild(AboutPanel)
+        self.assertFalse(standalone.auto_update_checkbox.isChecked())
+        with patch.object(self.window.update_checker, "check") as check:
+            panel.check_now_button.click()
+        check.assert_called_once_with(manual=True)
+        self.assertFalse(panel.check_now_button.isEnabled())
+
+    def test_update_reminder_waits_for_modal_and_manual_bypasses_skip(self):
+        checker = self.window.update_checker
+        checker.auto_enabled = True
+        release = Release("v9.0.0", RELEASE_PAGE + "v9.0.0")
+
+        def show_result():
+            self.window._show_update_result(False, release, "")
+            self.window._show_pending_update()
+
+        with patch.object(self.window, "_show_release_dialog") as show_dialog:
+            with patch.object(QApplication, "activeModalWidget", return_value=self.window):
+                show_result()
+                show_dialog.assert_not_called()
+            self.window._show_pending_update()
+            show_dialog.assert_called_once_with(self.window, release, automatic=True)
+            show_dialog.reset_mock()
+            checker.defer_reminder(release, skip=True)
+            show_result()
+            show_dialog.assert_not_called()
+            self.window._show_update_result(True, release, "")
+            show_dialog.assert_called_once_with(self.window, release, automatic=False)
 
     def test_line_wrap_button_precedes_fold_and_persists_for_all_tabs(self):
         toolbar_layout = self.window.wrap_button.parentWidget().layout()
